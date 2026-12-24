@@ -100,16 +100,3 @@ class MultiHeadCausalSelfAttention(nn.Module):
         output = self.out_proj(z)
 
         return output
-
-
-if __name__ == "__main__":
-    model = MultiHeadCausalSelfAttention(d_model=64, num_heads=4, max_seq_len=128)
-
-    x = torch.randn(2, 8, 64)
-
-    output = model(x)
-
-    print("Input shape:", x.shape)
-    print("Output shape:", output.shape)
-
-    print("Trainable parameters:", sum(p.numel() for p in model.parameters()))

@@ -34,21 +34,3 @@ class GPTEmbedding(nn.Module):
         embeddings = token_emb + position_emb
 
         return self.dropout(embeddings)
-
-
-if __name__ == "__main__":
-    model = GPTEmbedding(vocab_size=1000, d_model=64, max_seq_len=128, dropout=0.1)
-
-    x = torch.randint(low=0, high=1000, size=(2, 8))
-
-    output = model(x)
-
-    print("Input shape:", x.shape)
-    print("Input dtype:", x.dtype)
-
-    print("Output shape:", output.shape)
-    print("Output dtype:", output.dtype)
-
-    print("Trainable parameters:", sum(p.numel() for p in model.parameters()))
-
-    print("All outputs finite:", torch.isfinite(output).all().item())

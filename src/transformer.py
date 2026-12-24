@@ -32,20 +32,3 @@ class TransformerBlock(nn.Module):
         x = x + self.dropout2(self.feedforward(self.norm2(x)))
 
         return x
-
-
-if __name__ == "__main__":
-    model = TransformerBlock(
-        d_model=64, num_heads=4, max_seq_len=128, expansion_factor=4, dropout=0.1
-    )
-
-    x = torch.randn(2, 8, 64)
-
-    output = model(x)
-
-    print("Input shape:", x.shape)
-    print("Output shape:", output.shape)
-
-    print("Trainable parameters:", sum(p.numel() for p in model.parameters()))
-
-    print("All outputs finite:", torch.isfinite(output).all().item())
