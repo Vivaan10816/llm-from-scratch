@@ -1,10 +1,17 @@
 import math
 import time
 from contextlib import nullcontext
+from dataclasses import asdict
+from pathlib import Path
 
 import torch
 from torch.utils.data import DataLoader
 
+from src.checkpoint import (
+    CheckpointManager,
+    capture_rng_state,
+    restore_rng_state,
+)
 from src.gpt import GPT
 from src.optimizer import configure_optimizer
 from src.scheduler import WarmupCosineScheduler
@@ -62,6 +69,8 @@ class Trainer:
             "cuda",
             enabled=(self.device.type == "cuda" and self.precision == "fp16"),
         )
+
+        self.checkpoint_manager = CheckpointManager(config.checkpoint_dir)
 
         self.global_step = 0
         self.tokens_seen = 0
@@ -279,22 +288,139 @@ class Trainer:
 
         val_loss = total_loss / total_tokens
 
+        is_best = val_loss < self.best_val_loss
+
+        if is_best:
+            self.best_val_loss = val_loss
+
         metrics = {
             "step": self.global_step,
             "loss": val_loss,
             "perplexity": (math.exp(val_loss) if val_loss < 709 else float("inf")),
             "num_batches": num_batches,
             "num_tokens": total_tokens,
+            "is_best": is_best,
         }
-
-        self.best_val_loss = min(
-            self.best_val_loss,
-            val_loss,
-        )
 
         self.history["validation"].append(metrics)
 
         return metrics
+
+    def checkpoint_state(self) -> dict:
+        return {
+            "model": self.model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "scaler": self.scaler.state_dict(),
+            "model_config": asdict(self.model.config),
+            "training_config": asdict(self.config),
+            "precision": self.precision,
+            "global_step": self.global_step,
+            "tokens_seen": self.tokens_seen,
+            "skipped_steps": self.skipped_steps,
+            "skipped_tokens": self.skipped_tokens,
+            "best_val_loss": self.best_val_loss,
+            "history": self.history,
+            "rng_state": capture_rng_state(),
+        }
+
+    def save_checkpoint(
+        self,
+        is_best: bool = False,
+        save_periodic: bool = True,
+    ) -> dict:
+        state = self.checkpoint_state()
+
+        paths = self.checkpoint_manager.save(
+            state=state,
+            step=self.global_step,
+            is_best=is_best,
+            save_periodic=save_periodic,
+        )
+
+        print(
+            f"Checkpoint saved | Step: {self.global_step}",
+            flush=True,
+        )
+
+        if is_best:
+            print(
+                f"New best model | Validation loss: {self.best_val_loss:.4f}",
+                flush=True,
+            )
+
+        return paths
+
+    def load_checkpoint(
+        self,
+        path: str | Path | None = None,
+    ) -> None:
+        if path is None:
+            state = self.checkpoint_manager.load_latest(map_location="cpu")
+        else:
+            state = self.checkpoint_manager.load(
+                path,
+                map_location="cpu",
+            )
+
+        if state["model_config"] != asdict(self.model.config):
+            raise ValueError("Model configuration mismatch")
+
+        saved_config = state["training_config"]
+        current_config = asdict(self.config)
+
+        ignored_fields = {
+            "checkpoint_dir",
+            "log_dir",
+            "log_interval",
+            "checkpoint_interval",
+        }
+
+        for key, value in saved_config.items():
+            if key in ignored_fields:
+                continue
+
+            if current_config.get(key) != value:
+                raise ValueError(f"Training configuration mismatch: {key}")
+
+        if state["precision"] != self.precision:
+            raise ValueError("Training precision mismatch")
+
+        self.model.load_state_dict(
+            state["model"],
+            strict=True,
+        )
+
+        self.optimizer.load_state_dict(state["optimizer"])
+
+        if self.scaler.is_enabled():
+            self.scaler.load_state_dict(state["scaler"])
+
+        self.global_step = state["global_step"]
+        self.tokens_seen = state["tokens_seen"]
+        self.skipped_steps = state["skipped_steps"]
+        self.skipped_tokens = state["skipped_tokens"]
+        self.best_val_loss = state["best_val_loss"]
+        self.history = state["history"]
+
+        self.scheduler.step(
+            self.optimizer,
+            self.global_step,
+        )
+
+        self.train_iterator = iter(self.train_loader)
+
+        restore_rng_state(state["rng_state"])
+
+        print(
+            f"Checkpoint restored | Step: {self.global_step}",
+            flush=True,
+        )
+
+        print(
+            f"Tokens seen: {self.tokens_seen:,} | "
+            f"Best validation loss: {self.best_val_loss:.4f}",
+            flush=True,
+        )
 
     def _print_train_metrics(self, metrics: dict) -> None:
         print(
@@ -326,6 +452,7 @@ class Trainer:
         print(f"Precision: {self.precision}")
         print(f"Gradient scaling: {self.scaler.is_enabled()}")
         print(f"Trainable parameters: {num_parameters:,}")
+        print(f"Starting step: {self.global_step}")
         print(f"Maximum steps: {self.config.max_steps}")
         print(f"Micro-batch size: {self.config.batch_size}")
 
@@ -335,9 +462,14 @@ class Trainer:
 
         training_start = time.perf_counter()
 
-        if self.global_step == 0:
+        if self.global_step == 0 and not self.history["validation"]:
             initial_metrics = self.evaluate()
             self._print_val_metrics(initial_metrics)
+
+            self.save_checkpoint(
+                is_best=initial_metrics["is_best"],
+                save_periodic=False,
+            )
 
         while self.global_step < self.config.max_steps:
             metrics = self.train_step()
@@ -348,6 +480,8 @@ class Trainer:
             ):
                 self._print_train_metrics(metrics)
 
+            is_best = False
+
             if (
                 self.global_step % self.config.eval_interval == 0
                 or self.global_step == self.config.max_steps
@@ -355,10 +489,23 @@ class Trainer:
                 val_metrics = self.evaluate()
                 self._print_val_metrics(val_metrics)
 
+                is_best = val_metrics["is_best"]
+
+            save_periodic = (
+                self.global_step % self.config.checkpoint_interval == 0
+                or self.global_step == self.config.max_steps
+            )
+
+            if is_best or save_periodic:
+                self.save_checkpoint(
+                    is_best=is_best,
+                    save_periodic=save_periodic,
+                )
+
         total_time = time.perf_counter() - training_start
 
         print("\nTraining completed.")
-        print(f"Total training time: {total_time:.2f}s")
+        print(f"Training session time: {total_time:.2f}s")
         print(f"Successful updates: {self.global_step:,}")
         print(f"Skipped updates: {self.skipped_steps:,}")
         print(f"Tokens used in updates: {self.tokens_seen:,}")
