@@ -1,5 +1,6 @@
 import math
 import time
+from contextlib import nullcontext
 
 import torch
 from torch.utils.data import DataLoader
@@ -18,9 +19,6 @@ class Trainer:
         train_loader: DataLoader,
         val_loader: DataLoader,
     ):
-        if config.precision != "fp32":
-            raise ValueError("Mixed precision is not implemented yet")
-
         if len(train_loader) == 0:
             raise ValueError("Training DataLoader is empty")
 
@@ -35,6 +33,7 @@ class Trainer:
 
         self.config = config
         self.device = self._resolve_device(config.device)
+        self.precision = self._resolve_precision(config.precision)
 
         self.model = model.to(self.device)
 
@@ -59,8 +58,15 @@ class Trainer:
             total_steps=config.max_steps,
         )
 
+        self.scaler = torch.amp.GradScaler(
+            "cuda",
+            enabled=(self.device.type == "cuda" and self.precision == "fp16"),
+        )
+
         self.global_step = 0
         self.tokens_seen = 0
+        self.skipped_steps = 0
+        self.skipped_tokens = 0
         self.best_val_loss = float("inf")
 
         self.history = {
@@ -77,6 +83,30 @@ class Trainer:
             raise RuntimeError("CUDA is not available")
 
         return torch.device(device)
+
+    def _resolve_precision(self, precision: str) -> str:
+        if self.device.type == "cpu":
+            if precision != "fp32":
+                print(f"{precision} requested on CPU. Falling back to fp32.")
+
+            return "fp32"
+
+        if precision == "bf16":
+            if not torch.cuda.is_bf16_supported():
+                raise RuntimeError("BF16 is not supported on this GPU")
+
+        return precision
+
+    def _autocast_context(self):
+        if self.precision == "fp32":
+            return nullcontext()
+
+        dtype = torch.float16 if self.precision == "fp16" else torch.bfloat16
+
+        return torch.autocast(
+            device_type=self.device.type,
+            dtype=dtype,
+        )
 
     def _get_batch(self) -> tuple[torch.Tensor, torch.Tensor]:
         try:
@@ -108,38 +138,74 @@ class Trainer:
             self.global_step + 1,
         )
 
-        self.optimizer.zero_grad(set_to_none=True)
-
         accumulation_steps = self.config.gradient_accumulation_steps
+        consecutive_skips = 0
+        attempted_tokens = 0
 
-        total_loss = 0.0
-        total_tokens = 0
+        while True:
+            self.optimizer.zero_grad(set_to_none=True)
 
-        for _ in range(accumulation_steps):
-            x, y = self._get_batch()
+            total_loss = 0.0
+            total_tokens = 0
 
-            _, loss = self.model(x, y)
+            for _ in range(accumulation_steps):
+                x, y = self._get_batch()
 
-            if not torch.isfinite(loss):
-                self.optimizer.zero_grad(set_to_none=True)
-                raise RuntimeError("Non-finite training loss")
+                with self._autocast_context():
+                    _, loss = self.model(x, y)
 
-            num_tokens = y.numel()
+                if not torch.isfinite(loss):
+                    self.optimizer.zero_grad(set_to_none=True)
+                    raise RuntimeError("Non-finite training loss")
 
-            total_loss += loss.detach().item() * num_tokens
-            total_tokens += num_tokens
+                num_tokens = y.numel()
 
-            scaled_loss = loss / accumulation_steps
+                total_loss += loss.detach().item() * num_tokens
+                total_tokens += num_tokens
 
-            scaled_loss.backward()
+                scaled_loss = loss / accumulation_steps
 
-        grad_norm = torch.nn.utils.clip_grad_norm_(
-            self.model.parameters(),
-            max_norm=self.config.grad_clip,
-            error_if_nonfinite=True,
-        )
+                self.scaler.scale(scaled_loss).backward()
 
-        self.optimizer.step()
+            attempted_tokens += total_tokens
+
+            self.scaler.unscale_(self.optimizer)
+
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                self.model.parameters(),
+                max_norm=self.config.grad_clip,
+                error_if_nonfinite=not self.scaler.is_enabled(),
+            )
+
+            previous_scale = self.scaler.get_scale()
+
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+
+            current_scale = self.scaler.get_scale()
+
+            if current_scale < previous_scale:
+                self.skipped_steps += 1
+                self.skipped_tokens += total_tokens
+                consecutive_skips += 1
+
+                print(
+                    f"Gradient overflow | "
+                    f"Update skipped | "
+                    f"Scale: {previous_scale:.1f} "
+                    f"-> {current_scale:.1f}",
+                    flush=True,
+                )
+
+                if consecutive_skips >= 10:
+                    raise RuntimeError("Too many consecutive gradient overflows")
+
+                continue
+
+            if not torch.isfinite(grad_norm):
+                raise RuntimeError("Non-finite gradient norm")
+
+            break
 
         self.global_step += 1
         self.tokens_seen += total_tokens
@@ -157,8 +223,11 @@ class Trainer:
             "learning_rate": learning_rate,
             "grad_norm": grad_norm_value,
             "tokens_seen": self.tokens_seen,
+            "skipped_steps": self.skipped_steps,
+            "skipped_tokens": self.skipped_tokens,
+            "grad_scale": current_scale,
             "step_time_s": elapsed,
-            "tokens_per_second": total_tokens / elapsed,
+            "tokens_per_second": attempted_tokens / elapsed,
         }
 
         self.history["train"].append(metrics)
@@ -190,7 +259,8 @@ class Trainer:
                     non_blocking=self.device.type == "cuda",
                 )
 
-                _, loss = self.model(x, y)
+                with self._autocast_context():
+                    _, loss = self.model(x, y)
 
                 if not torch.isfinite(loss):
                     raise RuntimeError("Non-finite validation loss")
@@ -232,6 +302,7 @@ class Trainer:
             f"Loss: {metrics['loss']:.4f} | "
             f"LR: {metrics['learning_rate']:.6e} | "
             f"Grad norm: {metrics['grad_norm']:.4f} | "
+            f"Scale: {metrics['grad_scale']:.1f} | "
             f"Tokens/s: {metrics['tokens_per_second']:.2f} | "
             f"Time: {metrics['step_time_s']:.4f}s",
             flush=True,
@@ -252,10 +323,14 @@ class Trainer:
         )
 
         print(f"Device: {self.device}")
+        print(f"Precision: {self.precision}")
+        print(f"Gradient scaling: {self.scaler.is_enabled()}")
         print(f"Trainable parameters: {num_parameters:,}")
         print(f"Maximum steps: {self.config.max_steps}")
         print(f"Micro-batch size: {self.config.batch_size}")
+
         print(f"Gradient accumulation steps: {self.config.gradient_accumulation_steps}")
+
         print(f"Effective batch size: {self.config.effective_batch_size}")
 
         training_start = time.perf_counter()
@@ -284,7 +359,13 @@ class Trainer:
 
         print("\nTraining completed.")
         print(f"Total training time: {total_time:.2f}s")
-        print(f"Tokens processed: {self.tokens_seen:,}")
+        print(f"Successful updates: {self.global_step:,}")
+        print(f"Skipped updates: {self.skipped_steps:,}")
+        print(f"Tokens used in updates: {self.tokens_seen:,}")
+        print(f"Skipped tokens: {self.skipped_tokens:,}")
+
+        print(f"Total tokens processed: {self.tokens_seen + self.skipped_tokens:,}")
+
         print(f"Best validation loss: {self.best_val_loss:.4f}")
 
         return self.history

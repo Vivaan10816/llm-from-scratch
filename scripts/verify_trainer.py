@@ -122,6 +122,20 @@ def main():
 
     print(f"Final clipped gradient norm: {final_grad_norm:.6f}")
 
+    if trainer.device.type == "cpu":
+        assert trainer.precision == "fp32"
+        assert not trainer.scaler.is_enabled()
+
+    elif trainer.precision == "fp16":
+        assert trainer.scaler.is_enabled()
+
+    assert all(metrics["grad_scale"] > 0 for metrics in history["train"])
+
+    assert trainer.skipped_steps >= 0
+    assert trainer.skipped_tokens >= 0
+
+    assert all(parameter.dtype == torch.float32 for parameter in model.parameters())
+
     print("\nAll trainer verification checks passed.")
 
 
