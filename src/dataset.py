@@ -4,6 +4,8 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
+from src.sampler import ResumableBatchSampler
+
 
 class GPTDataset(Dataset):
     def __init__(
@@ -89,4 +91,43 @@ def create_dataloader(
         num_workers=num_workers,
         drop_last=drop_last,
         pin_memory=pin_memory,
+    )
+
+
+def create_resumable_dataloader(
+    data_path: str | Path,
+    context_length: int,
+    batch_size: int,
+    stride: int = 1,
+    dtype: str = "uint16",
+    shuffle: bool = True,
+    drop_last: bool = True,
+    pin_memory: bool = False,
+    seed: int = 42,
+) -> DataLoader:
+
+    dataset = GPTDataset(
+        data_path=data_path,
+        context_length=context_length,
+        stride=stride,
+        dtype=dtype,
+    )
+
+    sampler = ResumableBatchSampler(
+        dataset_size=len(dataset),
+        batch_size=batch_size,
+        seed=seed,
+        shuffle=shuffle,
+        drop_last=drop_last,
+    )
+
+    generator = torch.Generator()
+    generator.manual_seed(seed + 1)
+
+    return DataLoader(
+        dataset,
+        batch_sampler=sampler,
+        num_workers=0,
+        pin_memory=pin_memory,
+        generator=generator,
     )

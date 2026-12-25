@@ -14,6 +14,7 @@ from src.checkpoint import (
 )
 from src.gpt import GPT
 from src.optimizer import configure_optimizer
+from src.sampler import ResumableBatchSampler
 from src.scheduler import WarmupCosineScheduler
 from src.training_config import TrainingConfig
 
@@ -32,10 +33,27 @@ class Trainer:
         if len(val_loader) == 0:
             raise ValueError("Validation DataLoader is empty")
 
-        if not train_loader.drop_last:
+        batch_sampler = train_loader.batch_sampler
+
+        if isinstance(batch_sampler, ResumableBatchSampler):
+            self.resumable_sampler = batch_sampler
+
+            if train_loader.num_workers != 0:
+                raise ValueError("Resumable training requires num_workers=0")
+
+            batch_size = batch_sampler.batch_size
+            drop_last = batch_sampler.drop_last
+
+        else:
+            self.resumable_sampler = None
+
+            batch_size = train_loader.batch_size
+            drop_last = train_loader.drop_last
+
+        if not drop_last:
             raise ValueError("Training DataLoader must drop incomplete batches")
 
-        if train_loader.batch_size != config.batch_size:
+        if batch_size != config.batch_size:
             raise ValueError("Training batch size does not match configuration")
 
         self.config = config
@@ -320,6 +338,11 @@ class Trainer:
             "skipped_tokens": self.skipped_tokens,
             "best_val_loss": self.best_val_loss,
             "history": self.history,
+            "sampler_state": (
+                self.resumable_sampler.state_dict()
+                if self.resumable_sampler is not None
+                else None
+            ),
             "rng_state": capture_rng_state(),
         }
 
@@ -385,6 +408,14 @@ class Trainer:
         if state["precision"] != self.precision:
             raise ValueError("Training precision mismatch")
 
+        sampler_state = state.get("sampler_state")
+
+        if sampler_state is not None and self.resumable_sampler is None:
+            raise ValueError("Checkpoint requires a resumable sampler")
+
+        if sampler_state is None and self.resumable_sampler is not None:
+            raise ValueError("Checkpoint does not contain sampler state")
+
         self.model.load_state_dict(
             state["model"],
             strict=True,
@@ -407,6 +438,9 @@ class Trainer:
             self.global_step,
         )
 
+        if sampler_state is not None:
+            self.resumable_sampler.load_state_dict(sampler_state)
+
         self.train_iterator = iter(self.train_loader)
 
         restore_rng_state(state["rng_state"])
@@ -421,6 +455,15 @@ class Trainer:
             f"Best validation loss: {self.best_val_loss:.4f}",
             flush=True,
         )
+
+        if self.resumable_sampler is not None:
+            print(
+                f"Sampler epoch: "
+                f"{self.resumable_sampler.epoch} | "
+                f"Position: "
+                f"{self.resumable_sampler.position}",
+                flush=True,
+            )
 
     def _print_train_metrics(self, metrics: dict) -> None:
         print(
@@ -459,6 +502,8 @@ class Trainer:
         print(f"Gradient accumulation steps: {self.config.gradient_accumulation_steps}")
 
         print(f"Effective batch size: {self.config.effective_batch_size}")
+
+        print(f"Resumable sampling: {self.resumable_sampler is not None}")
 
         training_start = time.perf_counter()
 
